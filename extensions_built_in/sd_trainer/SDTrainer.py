@@ -38,7 +38,7 @@ from toolkit.train_tools import precondition_model_outputs_flow_match
 from toolkit.models.diffusion_feature_extraction import DiffusionFeatureExtractor, load_dfe
 from toolkit.util.losses import wavelet_loss, stepped_loss, band_loss
 import torch.nn.functional as F
-from toolkit.unloader import unload_text_encoder
+from toolkit.unloader import unload_text_encoder, FakeTextEncoder
 from PIL import Image
 from torchvision.transforms import functional as TF
 from toolkit.basic import flush
@@ -310,12 +310,32 @@ class SDTrainer(BaseSDTrainProcess):
 
     def hook_before_train_loop(self):
         super().hook_before_train_loop()
-        if self.is_caching_text_embeddings:
-            # make sure model is on cpu for this part so we don't oom.
+
+        # A model may load a placeholder text encoder when the dataset's text
+        # embeddings were cached on disk ahead of time (e.g. Krea 2 on a low-RAM
+        # T4). In that case every item must come from the cache and no prompt can
+        # be encoded at startup.
+        te_is_placeholder = isinstance(self.sd.text_encoder, FakeTextEncoder) or (
+            isinstance(self.sd.text_encoder, list)
+            and len(self.sd.text_encoder) > 0
+            and all(isinstance(te, FakeTextEncoder) for te in self.sd.text_encoder)
+        )
+
+        # Park the unet before a real text-embedding caching pass so a resident
+        # DiT does not collide with the encoder on low-RAM machines. With
+        # precomputed embeddings there is nothing to encode, so skip the bounce.
+        if self.is_caching_text_embeddings and not te_is_placeholder:
             self.sd.unet.to('cpu')
-        
+
+        if te_is_placeholder and not self.is_caching_text_embeddings:
+            raise ValueError(
+                "model_kwargs.precomputed_text_embeddings requires "
+                "dataset.cache_text_embeddings: True so prompt embeddings are "
+                "read from disk instead of encoded at train time."
+            )
+
         # cache unconditional embeds (blank prompt); text-generating models have no text encoder
-        if not getattr(self.sd, 'is_llm', False):
+        if not getattr(self.sd, 'is_llm', False) and not te_is_placeholder:
             with torch.no_grad():
                 self.unconditional_embeds = self.encode_static_prompt(
                     [self.train_config.unconditional_prompt],
@@ -372,40 +392,80 @@ class SDTrainer(BaseSDTrainProcess):
 
         # handle unload text encoder
         if self.train_config.unload_text_encoder or self.is_caching_text_embeddings:
-            print_acc("Caching embeddings and unloading text encoder")
-            with torch.no_grad():
+            if te_is_placeholder:
+                print_acc(
+                    "Using precomputed text embeddings from disk; text encoder skipped"
+                )
                 if self.train_config.train_text_encoder:
-                    raise ValueError("Cannot unload text encoder if training text encoder")
-                # cache embeddings
-                self.sd.text_encoder_to(self.device_torch)
-                self.cached_blank_embeds = self.encode_static_prompt("")
-                if self.trigger_word is not None:
-                    self.cached_trigger_embeds = self.encode_static_prompt(self.trigger_word)
+                    raise ValueError(
+                        "Cannot train the text encoder when it is skipped for "
+                        "precomputed text embeddings"
+                    )
                 if self.train_config.diff_output_preservation:
-                    self.cached_dop_class_embeds = self.encode_static_prompt(self.train_config.diff_output_preservation_class)
-                    self.diff_output_preservation_embeds = self.cached_dop_class_embeds
-                
+                    raise ValueError(
+                        "diff_output_preservation needs the text encoder; cache its "
+                        "embeddings separately or disable it"
+                    )
+                if (
+                    self.train_config.do_cfg
+                    or self.train_config.do_random_cfg
+                    or self.train_config.blank_prompt_preservation
+                    or self.train_config.do_guidance_loss
+                ):
+                    raise ValueError(
+                        "CFG / guidance loss / blank prompt preservation need the "
+                        "text encoder; disable them when using precomputed text "
+                        "embeddings"
+                    )
+                self.cached_blank_embeds = None
+                self.cached_trigger_embeds = None
+                self.cached_dop_class_embeds = None
+                if not self.train_config.disable_sampling:
+                    print_acc(
+                        "WARNING: sampling requires the text encoder; disabling "
+                        "sampling for this run"
+                    )
+                    self.train_config.disable_sampling = True
                 self.cache_sample_prompts()
-                
-                print_acc("\n***** UNLOADING TEXT ENCODER *****")
-                if self.is_caching_text_embeddings:
-                    print_acc("Embeddings cached to disk. We dont need the text encoder anymore")
-                else:
-                    print_acc("This will train only with a blank prompt or trigger word, if set")
-                    print_acc("If this is not what you want, remove the unload_text_encoder flag")
-                print_acc("***********************************")
-                print_acc("")
+            else:
+                print_acc("Caching embeddings and unloading text encoder")
+                with torch.no_grad():
+                    if self.train_config.train_text_encoder:
+                        raise ValueError("Cannot unload text encoder if training text encoder")
+                    # cache embeddings
+                    self.sd.text_encoder_to(self.device_torch)
+                    self.cached_blank_embeds = self.encode_static_prompt("")
+                    if self.trigger_word is not None:
+                        self.cached_trigger_embeds = self.encode_static_prompt(self.trigger_word)
+                    if self.train_config.diff_output_preservation:
+                        self.cached_dop_class_embeds = self.encode_static_prompt(self.train_config.diff_output_preservation_class)
+                        self.diff_output_preservation_embeds = self.cached_dop_class_embeds
 
-                # unload the text encoder
-                if self.is_caching_text_embeddings:
-                    unload_text_encoder(self.sd)
-                else:
-                    # todo once every model is tested to work, unload properly. Though, this will all be merged into one thing.
-                    # keep legacy usage for now. 
-                    self.sd.text_encoder_to("cpu")
-                flush()
-        
-        if self.train_config.blank_prompt_preservation and self.cached_blank_embeds is None:
+                    self.cache_sample_prompts()
+
+                    print_acc("\n***** UNLOADING TEXT ENCODER *****")
+                    if self.is_caching_text_embeddings:
+                        print_acc("Embeddings cached to disk. We dont need the text encoder anymore")
+                    else:
+                        print_acc("This will train only with a blank prompt or trigger word, if set")
+                        print_acc("If this is not what you want, remove the unload_text_encoder flag")
+                    print_acc("***********************************")
+                    print_acc("")
+
+                    # unload the text encoder
+                    if self.is_caching_text_embeddings:
+                        unload_text_encoder(self.sd)
+                    else:
+                        # todo once every model is tested to work, unload properly. Though, this will all be merged into one thing.
+                        # keep legacy usage for now.
+                        self.sd.text_encoder_to("cpu")
+                    flush()
+
+        if (
+            self.train_config.blank_prompt_preservation
+            and self.cached_blank_embeds is None
+            and not te_is_placeholder
+        ):
             # make sure we have this if not unloading
             self.cached_blank_embeds = self.sd.encode_prompt("").to(
                 self.device_torch,

@@ -37,7 +37,7 @@ from toolkit.lora_special import LoRASpecialNetwork
 from toolkit.models.base_model import BaseModel
 from toolkit.models.v2.vae.qwen_image import QwenImageVAE, QwenImageVAEHolderMixin
 from toolkit.models.v2.text_encoders.qwen3_vl import (
-    Qwen3VLTextEncoder,
+    Qwen3VLComfyEncoder,
     patch_qwen_vl_patch_embed,
 )
 from toolkit.basic import flush
@@ -240,7 +240,7 @@ class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
         processor = Qwen2TokenizerFast.from_pretrained(
             te_path, max_length=self.max_text_length, token=HF_TOKEN
         )
-        text_encoder = Qwen3VLTextEncoder.load_model(
+        text_encoder = Qwen3VLComfyEncoder.load_model(
             te_path, dtype=dtype, subfolder="", token=HF_TOKEN
         )
         vl_processor = None
@@ -386,9 +386,33 @@ class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
         transformer.aitk_post_load(**self.component_load_kwargs("transformer"))
         flush()
 
-        tokenizer, processor, vl_processor, text_encoder = self._load_text_encoder()
-        text_encoder.aitk_post_load(**self.component_load_kwargs("te"))
-        flush()
+        if self.model_config.model_kwargs.get("precomputed_text_embeddings", False):
+            # Low-RAM / resumable training: the dataset's text embeddings were
+            # cached on disk ahead of time (scripts/cache_krea2_text_embeddings.py),
+            # so the Qwen3-VL text encoder never has to be resident next to the
+            # DiT on a small GPU. Sampling must be disabled because
+            # get_prompt_embeds()/encode_prompt() are unavailable.
+            from toolkit.unloader import FakeTextEncoder
+
+            self.print_and_status_update(
+                "Skipping text encoder (model_kwargs.precomputed_text_embeddings)"
+            )
+            # tokenizer / processor are tiny and still used by the dataset for
+            # caption bookkeeping; their weights are not needed.
+            tokenizer = AutoTokenizer.from_pretrained(
+                QWEN3_VL_PATH, max_length=self.max_text_length, token=HF_TOKEN
+            )
+            processor = Qwen2TokenizerFast.from_pretrained(
+                QWEN3_VL_PATH, max_length=self.max_text_length, token=HF_TOKEN
+            )
+            vl_processor = None
+            text_encoder = FakeTextEncoder(
+                device=self.te_device_torch, dtype=self.torch_dtype
+            )
+        else:
+            tokenizer, processor, vl_processor, text_encoder = self._load_text_encoder()
+            text_encoder.aitk_post_load(**self.component_load_kwargs("te"))
+            flush()
 
         vae = self._load_vae()
         vae.to(self.vae_device_torch, dtype=self.vae_torch_dtype)

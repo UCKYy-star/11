@@ -74,6 +74,37 @@ class Qwen3VLTextEncoder(Qwen3VLForConditionalGeneration, OstrisTransformersMixi
         return patch_qwen_vl_patch_embed(self)
 
 
+class Qwen3VLComfyEncoder(Qwen3VLTextEncoder):
+    """Qwen3-VL from a ComfyUI single file (int8 convrot or bf16) used purely for
+    hidden-state conditioning.
+
+    Same key layout and forward as :class:`Qwen3VLTextEncoder`, but the tied LM
+    head is dropped. The Comfy repack stores the tied embedding table as integer
+    codes, and ``load_state_dict(assign=True)`` cannot put those into a float,
+    grad-requiring ``lm_head.weight`` Parameter. Conditioning only reads
+    ``hidden_states``, so the head is dead weight anyway.
+    """
+
+    # int8 repack keeps its non-quantized norms/mlp at the file's bf16; unify
+    # them with the requested compute dtype (T4 fp16) like the other encoders.
+    aitk_cast_quantized_load = True
+
+    @classmethod
+    def aitk_from_config(cls, config):
+        # no tied LM head: also drop the tie so the meta build never links it to
+        # the (later replaced, int8) embedding table
+        config.tie_word_embeddings = False
+        model = super().aitk_from_config(config)
+        model.lm_head = torch.nn.Identity()
+        return model
+
+    @classmethod
+    def convert_state_dict_on_load(cls, state_dict):
+        out = super().convert_state_dict_on_load(state_dict)
+        out.pop("lm_head.weight", None)
+        return out
+
+
 class Qwen3VLModelEncoder(Qwen3VLModel, OstrisTransformersMixin):
     """The inner Qwen3-VL base model (what AutoModel resolves): its
     last_hidden_state is the instruction feature boogu_image / ideogram4

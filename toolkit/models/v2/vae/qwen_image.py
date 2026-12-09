@@ -19,19 +19,32 @@ class QwenImageVAEHolderMixin:
     # tile the decode when low_vram (decode only; encode stays untiled)
     vae_decode_tiled_on_low_vram = False
 
+    def _restore_vae_dtype(self):
+        """Model loading parks the VAE in the *train* dtype (fp16) to save memory,
+        while ``vae_dtype`` (float32 for the Qwen/Wan VAE) lives on as
+        ``vae_torch_dtype``. Feeding ``vae_torch_dtype`` images to fp16 weights
+        makes conv3d raise "Input type (float) and bias type (c10::Half)". Put
+        the module back into the requested dtype before touching it."""
+        target = self.vae_torch_dtype
+        if target is not None and self.vae.dtype != target:
+            self.vae.to(dtype=target)
+
     def encode_images(self, image_list, device=None, dtype=None):
         if device is None:
             device = self.vae_device_torch
+        self._restore_vae_dtype()
         if dtype is None:
-            dtype = self.vae_torch_dtype
+            dtype = self.vae.dtype
 
         if self.vae.device == torch.device("cpu"):
             self.vae.to(device)
         self.vae.eval()
         self.vae.requires_grad_(False)
 
-        image_list = [image.to(device, dtype=dtype) for image in image_list]
-        images = torch.stack(image_list).to(device, dtype=dtype)
+        # always match the VAE's actual weights, not a requested dtype
+        vae_dtype = self.vae.dtype
+        image_list = [image.to(device, dtype=vae_dtype) for image in image_list]
+        images = torch.stack(image_list).to(device, dtype=vae_dtype)
         images = images.unsqueeze(2)  # add the frame dim
         latents = self.vae.encode(images).latent_dist.sample()
 
@@ -51,13 +64,14 @@ class QwenImageVAEHolderMixin:
     def decode_latents(self, latents: torch.Tensor, device=None, dtype=None):
         if device is None:
             device = self.vae_device_torch
+        self._restore_vae_dtype()
         if dtype is None:
-            dtype = self.vae_torch_dtype
+            dtype = self.vae.dtype
 
         if self.vae.device == torch.device("cpu"):
             self.vae.to(device)
 
-        latents = latents.to(device, dtype=dtype)
+        latents = latents.to(device, dtype=self.vae.dtype)
         latents = latents.unsqueeze(2)  # add the frame dim
 
         latents_mean = (

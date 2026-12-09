@@ -1892,7 +1892,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
         unet.requires_grad_(False)
         unet.eval()
         if vae is not None:
-            vae = vae.to(torch.device('cpu'), dtype=dtype)
+            # keep the VAE in the dtype the model config asked for (vae_dtype),
+            # not the train dtype: latent caching feeds images at vae_torch_dtype,
+            # and conv3d requires the weights to match.
+            vae_dtype = getattr(self.sd, 'vae_torch_dtype', None) or dtype
+            vae = vae.to(torch.device('cpu'), dtype=vae_dtype)
             vae.requires_grad_(False)
             vae.eval()
         if self.train_config.learnable_snr_gos:

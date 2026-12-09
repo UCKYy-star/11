@@ -420,6 +420,15 @@ class SingleStreamBlock(nn.Module):
 
 
 class SingleStreamDiT(nn.Module, OstrisModelMixin):
+    # The Comfy int8 repack stores its (few) non-quantized tensors -- norms,
+    # modulation MLPs, patch/text embedders -- at the file's bf16 precision while
+    # the linears are int8. Krea's get_noise_prediction feeds fp16 activations on
+    # a T4 (no bf16), so without this the bf16 norms/mm and fp16 activations would
+    # fight at the first matmul. Cast those floats (and the quant-layer biases) to
+    # the requested load dtype; int8/uint8 codes and scales are untouched by
+    # nn.Module.to(dtype). On bf16 machines this is a no-op.
+    aitk_cast_quantized_load = True
+
     def get_offload_ignore_modules(self):
         # modulation modules hold tiny live state the offloader must not page
         return [

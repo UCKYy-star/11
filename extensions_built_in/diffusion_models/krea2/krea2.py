@@ -108,16 +108,34 @@ def _load_mmdit_state_dict(name_or_path: str, filename: Optional[str]) -> dict:
     ``name_or_path`` may be: a ``.safetensors`` file, a directory containing one
     (``filename`` or the lone ``.safetensors`` in it), or a hub repo id (the
     file ``filename`` is downloaded, defaulting to ``model.safetensors``).
+
+    ComfyUI quantized repacks keep their per-layer configs either in
+    ``<layer>.comfy_quant`` marker tensors or, for the newer header-style
+    exports (e.g. the Comfy-Org Krea-2 nvfp4 file), in the safetensors
+    metadata under ``_quantization_metadata``. This loader reads the file
+    directly, so it has to synthesize the markers itself -- otherwise the
+    packed uint8 weights are handed to the float loader and blow up with
+    shape mismatches.
     """
+    from toolkit.models.v2._mixin import _markers_from_header
+
+    path = _resolve_mmdit_path(name_or_path, filename)
+    return _markers_from_header(path, load_file(path))
+
+
+def _resolve_mmdit_path(name_or_path: str, filename: Optional[str]) -> str:
+    """Resolve ``name_or_path``/``filename`` to a local .safetensors path."""
     if name_or_path.endswith(".safetensors") and os.path.isfile(name_or_path):
-        return load_file(name_or_path)
+        return name_or_path
 
     if os.path.isdir(name_or_path):
         if filename is not None:
-            return load_file(os.path.join(name_or_path, filename))
+            candidate = os.path.join(name_or_path, filename)
+            if os.path.isfile(candidate):
+                return candidate
         candidates = [f for f in os.listdir(name_or_path) if f.endswith(".safetensors")]
         if len(candidates) == 1:
-            return load_file(os.path.join(name_or_path, candidates[0]))
+            return os.path.join(name_or_path, candidates[0])
         raise FileNotFoundError(
             f"Could not pick an MMDiT checkpoint in {name_or_path}: found "
             f"{candidates}. Set model.model_kwargs.checkpoint_filename."
@@ -138,7 +156,7 @@ def _load_mmdit_state_dict(name_or_path: str, filename: Optional[str]) -> dict:
             f"Could not find {fname!r} in hub repo {name_or_path!r}. Set "
             "model.model_kwargs.checkpoint_filename to the weight file name."
         ) from e
-    return load_file(path)
+    return path
 
 
 class Krea2Model(QwenImageVAEHolderMixin, BaseModel):

@@ -2652,16 +2652,36 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 self.torch_profiler.start()
             did_oom = False
             loss_dict = None
+            oom_msg = None
             try:
                 with self.accelerator.accumulate(self.modules_being_trained):
                     loss_dict = self.hook_train_loop(batch_list)
-            except torch.cuda.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError as e:
                 did_oom = True
+                oom_msg = str(e)
             except RuntimeError as e:
                 if "CUDA out of memory" in str(e):
                     did_oom = True
+                    oom_msg = str(e)
                 else:
                     raise  # not an OOM; surface real errors
+            if did_oom and oom_msg:
+                # torch's message names the op and the failed request size, which
+                # is what tells us whether the hog is attention, an MLP block or a
+                # weight offload staging buffer.
+                lines = [l.strip() for l in oom_msg.strip().splitlines() if l.strip()]
+                print_acc("OOM detail: " + " | ".join(lines[:4]))
+                try:
+                    print_acc(
+                        "OOM memory: allocated=%.2fGB reserved=%.2fGB peak=%.2fGB"
+                        % (
+                            torch.cuda.memory_allocated() / 1e9,
+                            torch.cuda.memory_reserved() / 1e9,
+                            torch.cuda.max_memory_allocated() / 1e9,
+                        )
+                    )
+                except Exception:
+                    pass
             if did_oom:
                 self.num_consecutive_oom += 1
                 if self.num_consecutive_oom > 3:

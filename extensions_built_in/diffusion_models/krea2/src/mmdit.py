@@ -54,6 +54,16 @@ def ropeapply(xq: Tensor, xk: Tensor, freqs: Tensor) -> tuple[Tensor, Tensor]:
     return xq_.reshape(*xq.shape).to(xq.dtype), xk_.reshape(*xk.shape).to(xk.dtype)
 
 
+# Upper bound on the elements of one chunk's (B, H, L_chunk, S) score matrix.
+# The padding mask is a real (B, 1, L, S) tensor, so on hardware without flash /
+# cuDNN SDPA (e.g. Turing / T4) the math kernel is used and materialises the
+# whole score matrix (+ its softmax copy, + the autograd copies during the
+# gradient-checkpoint recompute). At 4096 image tokens that is ~1.7GB per copy,
+# which is what makes a 1024px step OOM on a 16GB card. Chunking only the query
+# axis bounds that peak; the math is identical.
+_ATTN_MAX_SCORE_ELEMS = 96_000_000
+
+
 def attention(
     q: Tensor,
     k: Tensor,
@@ -77,9 +87,29 @@ def attention(
         ],
         set_priority=True,
     ):
-        x = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
-        )
+        lq, s = q.shape[-2], k.shape[-2]
+        per_query = max(1, q.shape[0] * q.shape[1] * s)
+        chunk = max(1, _ATTN_MAX_SCORE_ELEMS // per_query)
+        if chunk >= lq:
+            x = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
+            )
+        else:
+            # Split the query axis; keys/values stay whole, so this is the same
+            # softmax over the same key set, just not all at once.
+            outs = []
+            for i in range(0, lq, chunk):
+                outs.append(
+                    F.scaled_dot_product_attention(
+                        q[:, :, i : i + chunk],
+                        k,
+                        v,
+                        attn_mask=None if mask is None else mask[..., i : i + chunk, :],
+                        scale=scale,
+                        enable_gqa=gqa,
+                    )
+                )
+            x = torch.cat(outs, dim=-2)
     return rearrange(x, "B H L D -> B L (H D)")
 
 

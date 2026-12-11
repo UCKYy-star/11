@@ -72,6 +72,18 @@ def attention(
     scale: float | None = None,
     gqa: bool = False,
 ) -> Tensor:
+    # GQA: expand K/V to the query head count *before* SDPA. The memory-efficient
+    # kernel -- the only fast path on Turing / T4, which has neither flash nor
+    # cuDNN SDPA -- does not accept ``enable_gqa``, and with the flag set SDPA
+    # falls all the way back to the math kernel, which materialises the full
+    # (H, L, S) scores + probs for backprop: ~3.4GB at 4096 image tokens, i.e.
+    # the difference between OOM and fitting. Expanding is 4 x 13MB instead.
+    if gqa and k.shape[1] != q.shape[1]:
+        _reps = q.shape[1] // k.shape[1]
+        k = k.repeat_interleave(_reps, dim=1)
+        v = v.repeat_interleave(_reps, dim=1)
+        gqa = False
+
     # cuDNN attention is NVIDIA-only, so hardcoding SDPBackend.CUDNN_ATTENTION
     # raises "No available kernel" on non-NVIDIA backends (AMD ROCm, Intel XPU,
     # Apple MPS). Pass a priority list instead: cuDNN is still preferred on

@@ -63,26 +63,40 @@ def ropeapply(xq: Tensor, xk: Tensor, freqs: Tensor) -> tuple[Tensor, Tensor]:
 # axis bounds that peak; the math is identical.
 _ATTN_MAX_SCORE_ELEMS = 96_000_000
 
+# Which kernel the last big attention call actually used ("efficient" vs
+# "fallback" = math). Printed once per process so a training journal shows it.
+_ATTN_BACKEND: str | None = None
 
-def attention(
+
+def _sdpa(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    mask: Tensor | None = None,
-    scale: float | None = None,
-    gqa: bool = False,
+    mask: Tensor | None,
+    scale: float | None,
+    fast: bool,
 ) -> Tensor:
-    # GQA: expand K/V to the query head count *before* SDPA. The memory-efficient
-    # kernel -- the only fast path on Turing / T4, which has neither flash nor
-    # cuDNN SDPA -- does not accept ``enable_gqa``, and with the flag set SDPA
-    # falls all the way back to the math kernel, which materialises the full
-    # (H, L, S) scores + probs for backprop: ~3.4GB at 4096 image tokens, i.e.
-    # the difference between OOM and fitting. Expanding is 4 x 13MB instead.
-    if gqa and k.shape[1] != q.shape[1]:
-        _reps = q.shape[1] // k.shape[1]
-        k = k.repeat_interleave(_reps, dim=1)
-        v = v.repeat_interleave(_reps, dim=1)
-        gqa = False
+    """SDPA that *proves* which kernel ran on the big sequence.
+
+    Trying EFFICIENT_ATTENTION alone makes an unsupported shape raise instead of
+    silently falling through to the math kernel (which materialises the whole
+    (H, L, S) score + prob matrix for backprop -- ~3.4GB at 4096 image tokens on
+    a 16GB T4). If that raises we fall back to the normal priority list.
+    """
+    global _ATTN_BACKEND
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+    if fast:
+        try:
+            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION], set_priority=True):
+                out = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, scale=scale
+                )
+            _ATTN_BACKEND = "efficient"
+            return out
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                raise  # never retry with a *bigger* kernel after an OOM
+            _ATTN_BACKEND = "fallback"
 
     # cuDNN attention is NVIDIA-only, so hardcoding SDPBackend.CUDNN_ATTENTION
     # raises "No available kernel" on non-NVIDIA backends (AMD ROCm, Intel XPU,
@@ -99,29 +113,66 @@ def attention(
         ],
         set_priority=True,
     ):
-        lq, s = q.shape[-2], k.shape[-2]
-        per_query = max(1, q.shape[0] * q.shape[1] * s)
-        chunk = max(1, _ATTN_MAX_SCORE_ELEMS // per_query)
-        if chunk >= lq:
-            x = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=mask, scale=scale, enable_gqa=gqa
-            )
-        else:
-            # Split the query axis; keys/values stay whole, so this is the same
-            # softmax over the same key set, just not all at once.
-            outs = []
-            for i in range(0, lq, chunk):
-                outs.append(
-                    F.scaled_dot_product_attention(
-                        q[:, :, i : i + chunk],
-                        k,
-                        v,
-                        attn_mask=None if mask is None else mask[..., i : i + chunk, :],
-                        scale=scale,
-                        enable_gqa=gqa,
-                    )
+        return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale)
+
+
+def attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    mask: Tensor | None = None,
+    scale: float | None = None,
+    gqa: bool = False,
+) -> Tensor:
+    global _ATTN_BACKEND
+    # GQA: expand K/V to the query head count *before* SDPA. The memory-efficient
+    # kernel -- the only fast path on Turing / T4, which has neither flash nor
+    # cuDNN SDPA -- does not accept ``enable_gqa``, and with the flag set SDPA
+    # falls all the way back to the math kernel, which materialises the full
+    # (H, L, S) scores + probs for backprop: ~3.4GB at 4096 image tokens, i.e.
+    # the difference between OOM and fitting. Expanding is 4 x 13MB instead.
+    if gqa and k.shape[1] != q.shape[1]:
+        _reps = q.shape[1] // k.shape[1]
+        k = k.repeat_interleave(_reps, dim=1)
+        v = v.repeat_interleave(_reps, dim=1)
+    gqa = False
+
+    # The fused kernels only take a plain layout; a strided (B,H,L,D) view from
+    # einops is enough for some builds to refuse the efficient path.
+    q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+
+    lq, s = q.shape[-2], k.shape[-2]
+    # The large (image) sequence always takes the forced-efficient attempt; the
+    # short text branch (s ~ 86) stays on the plain priority list so we never pay
+    # for the try/except there.
+    fast = s >= 1024 and mask is None
+
+    per_query = max(1, q.shape[0] * q.shape[1] * s)
+    chunk = max(1, _ATTN_MAX_SCORE_ELEMS // per_query)
+    seen = _ATTN_BACKEND
+    if chunk >= lq:
+        x = _sdpa(q, k, v, mask, scale, fast)
+    else:
+        # Split the query axis; keys/values stay whole, so this is the same
+        # softmax over the same key set, just not all at once.
+        outs = []
+        for i in range(0, lq, chunk):
+            outs.append(
+                _sdpa(
+                    q[:, :, i : i + chunk],
+                    k,
+                    v,
+                    None if mask is None else mask[..., i : i + chunk, :],
+                    scale,
+                    fast,
                 )
-            x = torch.cat(outs, dim=-2)
+            )
+        x = torch.cat(outs, dim=-2)
+    if seen is None and _ATTN_BACKEND is not None:
+        print(
+            f"[krea2] attn: L={lq} S={s} heads={q.shape[1]} "
+            f"dtype={q.dtype} -> {_ATTN_BACKEND}"
+        )
     return rearrange(x, "B H L D -> B L (H D)")
 
 
@@ -683,6 +734,14 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
                     kv_capture=ref_kv_capture,
                     kv_cache=blockkv,
                 )
+
+        if torch.cuda.is_available() and not getattr(self, "_dbg_attn_end", False):
+            self._dbg_attn_end = True
+            torch.cuda.synchronize()
+            print(
+                f"[krea2] fwd done: alloc={torch.cuda.memory_allocated() / 1e9:.2f}GB "
+                f"peak={torch.cuda.max_memory_allocated() / 1e9:.2f}GB"
+            )
 
         final = self.last(combined, t)
         output = final[:, txtlen : txtlen + imglen - reflen, :]

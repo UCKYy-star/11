@@ -9,8 +9,11 @@ velocity on the image tokens.
 Differences from the reference (all training-driven, numerically equivalent):
   - ``torch.compile`` decorators are dropped (they fight gradient checkpointing,
     LoRA module swapping and variable shapes during training).
-  - Attention uses a plain ``F.scaled_dot_product_attention`` instead of forcing
-    the cuDNN SDPA backend, so it works across dtypes / masks / backward.
+  - Attention runs the large (image) sequence through the memory-efficient SDPA
+    kernel explicitly. Turing / T4 has neither flash nor cuDNN SDPA, so relying
+    on the default dispatch silently lands on the math kernel, which keeps the
+    whole (H, L, S) score/prob matrix for backprop (~3.4GB at 4096 image
+    tokens). If the fused kernel is refused we fall back to chunked math.
   - ``enable_gradient_checkpointing`` / ``disable_gradient_checkpointing`` and a
     per-block ``torch.utils.checkpoint`` wrapper are added (gated on
     ``torch.is_grad_enabled()`` so eval/sampling never pays for it).
@@ -68,36 +71,20 @@ _ATTN_MAX_SCORE_ELEMS = 96_000_000
 _ATTN_BACKEND: str | None = None
 
 
-def _sdpa(
+def _sdpa_math(
     q: Tensor,
     k: Tensor,
     v: Tensor,
     mask: Tensor | None,
     scale: float | None,
-    fast: bool,
 ) -> Tensor:
-    """SDPA that *proves* which kernel ran on the big sequence.
+    """Slow path: the general priority list (usually the math kernel).
 
-    Trying EFFICIENT_ATTENTION alone makes an unsupported shape raise instead of
-    silently falling through to the math kernel (which materialises the whole
-    (H, L, S) score + prob matrix for backprop -- ~3.4GB at 4096 image tokens on
-    a 16GB T4). If that raises we fall back to the normal priority list.
+    Math materialises the whole (H, L, S) score + prob matrix for backprop --
+    ~3.4GB at 4096 image tokens on a 16GB T4 -- so callers always cap the query
+    chunk before coming here.
     """
-    global _ATTN_BACKEND
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
-    if fast:
-        try:
-            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION], set_priority=True):
-                out = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=mask, scale=scale
-                )
-            _ATTN_BACKEND = "efficient"
-            return out
-        except RuntimeError as e:
-            if "out of memory" in str(e).lower():
-                raise  # never retry with a *bigger* kernel after an OOM
-            _ATTN_BACKEND = "fallback"
-
     # cuDNN attention is NVIDIA-only, so hardcoding SDPBackend.CUDNN_ATTENTION
     # raises "No available kernel" on non-NVIDIA backends (AMD ROCm, Intel XPU,
     # Apple MPS). Pass a priority list instead: cuDNN is still preferred on
@@ -135,43 +122,62 @@ def attention(
         _reps = q.shape[1] // k.shape[1]
         k = k.repeat_interleave(_reps, dim=1)
         v = v.repeat_interleave(_reps, dim=1)
-    gqa = False
 
     # The fused kernels only take a plain layout; a strided (B,H,L,D) view from
     # einops is enough for some builds to refuse the efficient path.
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
 
     lq, s = q.shape[-2], k.shape[-2]
-    # The large (image) sequence always takes the forced-efficient attempt; the
-    # short text branch (s ~ 86) stays on the plain priority list so we never pay
-    # for the try/except there.
-    fast = s >= 1024 and mask is None
+    # Only the large (image) sequence and only the unmasked case: the short text
+    # branch (s ~ 86) has nothing to gain, and a 4D mask is not supported by the
+    # fused path anyway.
+    big = s >= 1024
+    fast = big and mask is None
+    first = big and _ATTN_BACKEND is None
+
+    if fast and _ATTN_BACKEND != "fallback":
+        # One fused call. The memory-efficient kernel never materialises the
+        # (H, L, S) score/prob matrix, so no query chunking is needed -- the
+        # chunk loop below is only a safety net for the math fallback.
+        try:
+            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION], set_priority=True):
+                out = F.scaled_dot_product_attention(q, k, v, scale=scale)
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                raise  # never retry with a *bigger* kernel after an OOM
+            _ATTN_BACKEND = "fallback"
+        else:
+            _ATTN_BACKEND = "efficient"
+            if first:
+                print(
+                    f"[krea2] attn: L={lq} S={s} heads={q.shape[1]} "
+                    f"dtype={q.dtype} -> efficient (fused)"
+                )
+            return rearrange(out, "B H L D -> B L (H D)")
 
     per_query = max(1, q.shape[0] * q.shape[1] * s)
     chunk = max(1, _ATTN_MAX_SCORE_ELEMS // per_query)
-    seen = _ATTN_BACKEND
     if chunk >= lq:
-        x = _sdpa(q, k, v, mask, scale, fast)
+        x = _sdpa_math(q, k, v, mask, scale)
     else:
         # Split the query axis; keys/values stay whole, so this is the same
         # softmax over the same key set, just not all at once.
         outs = []
         for i in range(0, lq, chunk):
             outs.append(
-                _sdpa(
+                _sdpa_math(
                     q[:, :, i : i + chunk],
                     k,
                     v,
                     None if mask is None else mask[..., i : i + chunk, :],
                     scale,
-                    fast,
                 )
             )
         x = torch.cat(outs, dim=-2)
-    if seen is None and _ATTN_BACKEND is not None:
+    if first:
         print(
             f"[krea2] attn: L={lq} S={s} heads={q.shape[1]} "
-            f"dtype={q.dtype} -> {_ATTN_BACKEND}"
+            f"dtype={q.dtype} -> fallback (math, chunk={chunk})"
         )
     return rearrange(x, "B H L D -> B L (H D)")
 

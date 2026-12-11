@@ -564,12 +564,36 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         combined = torch.cat((context, img), dim=1)
 
         # Pad combined sequence to a multiple of 256 to stabilize compiled kernel shapes.
+        # A plain text-to-image step (no reference tokens, no ref K/V cache) with
+        # no padded captions has an all-True mask, i.e. masking does nothing. In
+        # that case drop both the alignment pad and the mask: an attn_mask forces
+        # the SDPA math kernel on hardware without flash attention (Turing / T4),
+        # and that kernel materialises the full (H, L, S) scores *and* probs to
+        # backprop through -- ~4GB at 4096 image tokens. Without it SDPA can pick
+        # the memory-efficient kernel. The math is identical either way.
+        plain = (
+            reflen == 0
+            and ref_kv_cache is None
+            and ref_kv_capture is None
+            and mask is not None
+            and bool(mask.all())
+        )
         fulllen = combined.shape[1]
-        _padlen = (-fulllen) % 256
+        _padlen = 0 if plain else (-fulllen) % 256
         if _padlen > 0:
             combined = F.pad(combined, (0, 0, 0, _padlen))
             mask = F.pad(mask, (0, _padlen), value=False)
             pos = F.pad(pos, (0, 0, 0, _padlen))
+        if plain:
+            mask = None
+
+        if torch.is_grad_enabled() and not getattr(self, "_dbg_attn", False):
+            self._dbg_attn = True
+            print(
+                f"[krea2] step0: L={combined.shape[1]} pad={_padlen} "
+                f"mask={'none' if mask is None else '4d'} "
+                f"gckpt={self.gradient_checkpointing}"
+            )
 
         blockvec = tvec
         if reflen > 0:
@@ -589,7 +613,7 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
             blockvec = (tvec, self.tproj(t0), txtlen + imglen - reflen)
 
         padmask = mask  # (B, L) key-padding mask, incl. the 256-alignment pad
-        mask = _mask(mask)
+        mask = None if mask is None else _mask(mask)
 
         if reflen > 0 and isolate_refs:
             # Asymmetric attention (OminiControl2-style "feature reuse"): ref

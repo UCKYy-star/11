@@ -189,6 +189,14 @@ class MemoryManager:
                         # randomly skip some modules
                         if random.random() > offload_percent:
                             skip = True
+                    # never offload trainable adapter weights (lora_down/lora_up,
+                    # etc). They are tiny, and offloading them would move the
+                    # optimizer's target to cpu (breaking 8-bit cuda optimizers)
+                    # and route the adapter through the bouncing autograd fn.
+                    if child_name.rsplit(".", 1)[-1] in (
+                        "lora_down", "lora_up", "lora_mid", "lora_A", "lora_B"
+                    ):
+                        skip = True
                     if (
                         not getattr(child_module, "is_ostris_quantized", False)
                         and isinstance(getattr(child_module, "weight", None), torch.Tensor)
@@ -228,6 +236,14 @@ class MemoryManager:
                         # randomly skip some modules
                         if random.random() > offload_percent:
                             skip = True
+                    # never offload trainable adapter weights (lora_down/lora_up,
+                    # etc). They are tiny, and offloading them would move the
+                    # optimizer's target to cpu (breaking 8-bit cuda optimizers)
+                    # and route the adapter through the bouncing autograd fn.
+                    if child_name.rsplit(".", 1)[-1] in (
+                        "lora_down", "lora_up", "lora_mid", "lora_A", "lora_B"
+                    ):
+                        skip = True
                     if skip:
                         module._memory_manager.unmanaged_modules.append(child_module)
                     else:

@@ -457,6 +457,33 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 "their lora_up will never train (dead-LoRA bug). Re-run with "
                 "layer_offloading=false or update the toolkit.")
 
+        # one-shot gradient probe: hook lora_up so end_step_hook can report
+        # which blocks actually receive gradient. A block whose lora_up grad is
+        # always 0 is structurally dead (not in the graph), not under-trained.
+        self._lora_grad = {}
+        for lora in loras:
+            try:
+                p = getattr(getattr(lora, "lora_up", None), "weight", None)
+                if not isinstance(p, torch.nn.Parameter):
+                    continue
+                key = getattr(lora, "lora_name", str(id(lora)))
+                self._lora_grad.setdefault(key, 0.0)
+
+                def _mk(k):
+                    def _hook(grad):
+                        try:
+                            n = float(grad.detach().float().norm())
+                        except Exception:
+                            n = 0.0
+                        if n > self._lora_grad.get(k, 0.0):
+                            self._lora_grad[k] = n
+                        return None
+                    return _hook
+
+                p.register_hook(_mk(key))
+            except Exception:
+                pass
+
     def clean_up_saves(self):
         if not self.accelerator.is_main_process:
             return
@@ -542,7 +569,43 @@ class BaseSDTrainProcess(BaseTrainProcess):
         pass
     
     def end_step_hook(self):
-        pass
+        # one-shot gradient truth: which blocks actually receive gradient?
+        stats = getattr(self, "_lora_grad", None)
+        if stats and not getattr(self, "_lora_grad_reported", False) and self.step_num >= 5:
+            self._lora_grad_reported = True
+            try:
+                import re as _re
+                agg = {}
+                kinds = {}
+                for name, g in stats.items():
+                    m = _re.search(r"blocks[._](\d+)[._](.+)$", name)
+                    b = int(m.group(1)) if m else -1
+                    kind = m.group(2).replace("_", ".") if m else "?"
+                    agg.setdefault(b, []).append(g)
+                    k = kinds.setdefault(kind, [0, 0])
+                    k[1] += 1
+                    if g > 0.0:
+                        k[0] += 1
+                parts = []
+                for b in sorted(agg):
+                    gs = agg[b]
+                    nz = sum(1 for x in gs if x > 0.0)
+                    parts.append(f"b{b}:{nz}/{len(gs)}>0")
+                print_acc("[grad-check] " + " | ".join(parts))
+                kparts = [f"{k}={v[0]}/{v[1]}" for k, v in sorted(kinds.items())]
+                dead = sum(1 for v in stats.values() if v <= 0.0)
+                print_acc(
+                    f"[grad-check] by-kind {' '.join(kparts)} | "
+                    f"dead={dead}/{len(stats)}"
+                )
+                if dead:
+                    print_acc(
+                        "[grad-check] WARNING: adapters with a *exactly zero* gradient "
+                        "will never train. If train.dtype=float16 and you did not see "
+                        "'[grad-scale] fp16 loss scaling enabled', gradients underflowed."
+                    )
+            except Exception as _e:
+                print_acc(f"[grad-check] failed: {_e}")
 
     def drop_optimizer_state(self, params):
         # params that start over: the optimizer rebuilds their state on the next step

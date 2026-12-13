@@ -22,7 +22,9 @@ Works with just `safetensors` + `numpy` (no torch needed). Torch is used if
 present only to load .pt files (not required here).
 
 Exit codes: 0 = healthy, 2 = lora_B is (near) all-zero -> training bug,
-            3 = weak / under-trained, 1 = could not inspect.
+            3 = weak / under-trained, 4 = partial zeroing of lora_B
+            (fp16 gradient underflow without loss scaling) -> training bug,
+            1 = could not inspect.
 """
 
 import argparse
@@ -277,6 +279,24 @@ def main():
 
     if live:
         live_sorted = sorted(live, key=lambda r: r["b_rms"], reverse=True)
+        # per-block coverage: catches the "only block 0 trains" failure directly
+        per_block = {}
+        for r in rows:
+            m = re.search(r"blocks\.(\d+)", r["name"])
+            b = int(m.group(1)) if m else -1
+            d = per_block.setdefault(b, [0, 0])
+            d[1] += 1
+            if r["b_absmax"] >= 1e-6:
+                d[0] += 1
+        print("-" * 78)
+        print("per-block coverage (trained/total, |lora_B| >= 1e-6):")
+        cells = ["b%d:%d/%d" % (b, per_block[b][0], per_block[b][1])
+                 for b in sorted(per_block)]
+        for i in range(0, len(cells), 8):
+            print("  " + "  ".join(cells[i:i + 8]))
+        dead_blocks = [b for b in sorted(per_block) if per_block[b][0] == 0]
+        if dead_blocks:
+            print("  blocks with NO trained module:", dead_blocks)
         print("-" * 78)
         print("strongest trained modules (by lora_B RMS):")
         for r in live_sorted[:args.top]:
@@ -305,12 +325,23 @@ def main():
     print("=" * 78)
     verdict = None
     code = 0
+    zero_frac = (len(zero_mods) / len(rows)) if rows else 0.0
     if global_max == 0.0:
         verdict = "DEAD: every lora_B is exactly zero -> this LoRA was NEVER trained."
         code = 2
     elif global_max < 1e-6:
         verdict = "DEAD-ish: lora_B is numerically ~0 -> the LoRA never learned."
         code = 2
+    elif zero_mods and zero_frac > 0.10:
+        verdict = (("BROKEN (gradient starvation): %d/%d modules have lora_B == 0 while "
+                    "others trained. lora_B is zero-initialised and Adam moves any param "
+                    "whose gradient is non-zero, so an exact 0.0 means those layers got a "
+                    "gradient of exactly 0 on every step. On Krea2 this is fp16 gradient "
+                    "underflow: train.dtype=float16 with no loss scaling flushes every "
+                    "gradient below ~6e-8 to 0 (the block gates / softmax attention produce "
+                    "gradients that small). Fix the toolkit (fp16 GradScaler) and retrain "
+                    "from scratch; inference tweaks cannot help.") % (len(zero_mods), len(rows)))
+        code = 4
     elif global_max < 1e-3:
         verdict = "WEAK: lora_B moved but is tiny -> under-trained / lr too low / too few steps."
         code = 3

@@ -1324,7 +1324,7 @@ class SDTrainer(BaseSDTrainProcess):
         loss = loss.mean()
         if loss.item() > 1e3:
             pass
-        self.accelerator.backward(loss)
+        self.scaled_backward(loss)
         return pure_loss
 
 
@@ -1498,6 +1498,74 @@ class SDTrainer(BaseSDTrainProcess):
         )
     
 
+    # ------------------------------------------------------------------
+    # fp16 loss scaling
+    # ------------------------------------------------------------------
+    # There is no Accelerate mixed-precision plugin here, so an fp16 run
+    # (train.dtype: float16) walks the graph with *no* loss scaling. fp16
+    # flushes every gradient below its smallest subnormal (~6e-8) to an exact
+    # 0.0, and Krea2's block maths easily produces gradients that small:
+    # each block gates its branches (pregate/postgate), attention runs softmax
+    # over 4k+ tokens, and SwiGLU multiplies by silu(gate(x)). Measured on a
+    # 1200 step run that left 154/256 adapters with lora_up *exactly* 0.0 -
+    # only the last projection of each branch (attn.wo, mlp.down) and block 0
+    # had gradients big enough to survive. Adam cannot move a param whose grad
+    # is exactly zero, so those adapters were never trained at all.
+    # Scaling the loss keeps those small gradients representable in fp16; the
+    # grads are divided back before clipping/stepping. Only fp16 needs this
+    # (bf16 has fp32's exponent range). The LoRA params themselves are fp32
+    # (see BaseSDTrainProcess 'force_to(... torch.float32)'), so their weight
+    # gradients are computed in fp32 and the scaler just keeps the shared fp16
+    # part of the graph from flushing.
+    def _get_grad_scaler(self):
+        if not hasattr(self, '_aitk_grad_scaler'):
+            self._aitk_grad_scaler = None
+            enabled = bool(getattr(self, 'do_grad_scale', False)) and not getattr(
+                self, 'is_bfloat', False
+            )
+            dtype = str(getattr(self.train_config, 'dtype', '')).lower()
+            if enabled and dtype in ('float16', 'fp16', 'half'):
+                try:
+                    try:
+                        from torch.amp import GradScaler as _GradScaler
+
+                        scaler = _GradScaler('cuda')
+                    except (ImportError, TypeError, AttributeError):
+                        scaler = torch.cuda.amp.GradScaler()
+                    # Allow unscaling fp16 *parameters* too (full finetune in
+                    # fp16). Without this torch raises "Attempting to unscale
+                    # FP16 gradients" and the run dies. LoRA params are fp32,
+                    # so this is only a safety net.
+                    try:
+                        _org_unscale = scaler._unscale_grads_
+
+                        def _unscale(optimizer, inv_scale, found_inf, allow_fp16=False):
+                            return _org_unscale(optimizer, inv_scale, found_inf, True)
+
+                        scaler._unscale_grads_ = _unscale
+                    except Exception:
+                        pass
+                    if scaler.is_enabled():
+                        self._aitk_grad_scaler = scaler
+                        print_acc(
+                            f'[grad-scale] fp16 loss scaling enabled '
+                            f'(init_scale={scaler.get_scale():g})'
+                        )
+                except Exception as e:  # pragma: no cover - defensive
+                    print_acc(
+                        f'[grad-scale] loss scaling unavailable, training in raw '
+                        f'fp16 (small gradients will be flushed to 0): {e}'
+                    )
+        return self._aitk_grad_scaler
+
+    def scaled_backward(self, loss):
+        """Backward with fp16 loss scaling, same contract as accelerator.backward."""
+        scaler = self._get_grad_scaler()
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(loss).backward()
+        else:
+            self.accelerator.backward(loss)
+
     def train_llm_accumulation(self, batch: DataLoaderBatchDTO, accum_scale: float = 1.0):
         """Text-generating models (BaseModel.is_llm): no noise, scheduler, VAE or prompt
         encoding. The model computes its own loss from the batch (cached media + captions)
@@ -1516,7 +1584,7 @@ class SDTrainer(BaseSDTrainProcess):
             with self.timer('backward'):
                 loss = loss * loss_multiplier.mean()
                 # backward stays inside the network context (see the note in the diffusion path)
-                self.accelerator.backward(loss * accum_scale if accum_scale != 1.0 else loss)
+                self.scaled_backward(loss * accum_scale if accum_scale != 1.0 else loss)
         return loss.detach()
 
     def train_single_accumulation(self, batch: DataLoaderBatchDTO, accum_scale: float = 1.0):
@@ -2396,7 +2464,7 @@ class SDTrainer(BaseSDTrainProcess):
                     # if self.is_bfloat:
                     # loss.backward()
                     # else:
-                    self.accelerator.backward(loss * accum_scale if accum_scale != 1.0 else loss)
+                    self.scaled_backward(loss * accum_scale if accum_scale != 1.0 else loss)
 
         return loss.detach()
         # flush()
@@ -2441,6 +2509,14 @@ class SDTrainer(BaseSDTrainProcess):
             # grads of memory-managed (offloaded) params are async D2H copies into
             # pinned tensors; join them before anything on the CPU reads .grad
             sync_grad_transfers()
+            # undo fp16 loss scaling before clipping/stepping. the scaler also
+            # records whether any grad overflowed, and step() will skip the
+            # update for that iteration instead of writing inf/nan into the
+            # weights (see _get_grad_scaler).
+            grad_scaler = self._get_grad_scaler()
+            scaling = grad_scaler is not None and grad_scaler.is_enabled()
+            if scaling:
+                grad_scaler.unscale_(self.optimizer)
             # fix this for multi params
             if self.train_config.optimizer != 'adafactor':
                 if isinstance(self.params[0], dict):
@@ -2450,7 +2526,11 @@ class SDTrainer(BaseSDTrainProcess):
                     self.accelerator.clip_grad_norm_(self.params, self.train_config.max_grad_norm)
             # only step if we are not accumulating
             with self.timer('optimizer_step'):
-                self.optimizer.step()
+                if scaling:
+                    grad_scaler.step(self.optimizer)
+                    grad_scaler.update()
+                else:
+                    self.optimizer.step()
 
                 self.optimizer.zero_grad(set_to_none=True)
                 if self.adapter and isinstance(self.adapter, CustomAdapter):

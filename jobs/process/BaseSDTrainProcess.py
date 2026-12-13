@@ -417,6 +417,46 @@ class BaseSDTrainProcess(BaseTrainProcess):
         })
         return info
 
+    def _report_lora_wiring(self):
+        """Verify every LoRA adapter is actually in the forward graph.
+
+        If a memory manager overwrites ``org_module.forward`` after the adapter
+        was applied, the layer silently stops using the LoRA: ``lora_up`` (zero
+        init) never receives gradients, so its saved weights stay exactly zero
+        while the base weight is still bounced and the loss looks fine. Print a
+        one-line summary so this is obvious instead of surfacing as "the LoRA
+        does nothing".
+        """
+        net = getattr(self, 'network', None)
+        if net is None:
+            return
+        loras = list(getattr(net, 'unet_loras', []) or []) + list(
+            getattr(net, 'text_encoder_loras', []) or [])
+        if not loras:
+            return
+        live = bypassed = 0
+        devs = {}
+        for lora in loras:
+            try:
+                org = lora.org_module[0]
+            except Exception:
+                continue
+            if getattr(org, 'forward', None) == lora.forward:
+                live += 1
+            else:
+                bypassed += 1
+            for p in list(lora.parameters()):
+                d = p.device.type
+                devs[d] = devs.get(d, 0) + 1
+        print_acc(
+            f"[offload-check] LoRA modules={len(loras)} live={live} "
+            f"BYPASSED={bypassed} param_devices={devs}")
+        if bypassed:
+            print_acc(
+                "[offload-check] WARNING: adapters bypassed by offloading -> "
+                "their lora_up will never train (dead-LoRA bug). Re-run with "
+                "layer_offloading=false or update the toolkit.")
+
     def clean_up_saves(self):
         if not self.accelerator.is_main_process:
             return
@@ -2064,6 +2104,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         self.network,
                         self.device_torch
                     )
+
+                # prove the adapters are still wired into the forward graph
+                try:
+                    self._report_lora_wiring()
+                except Exception as _wire_err:
+                    print_acc(f"[offload-check] skipped: {_wire_err}")
 
             if self.embed_config is not None:
                 # we are doing embedding training as well

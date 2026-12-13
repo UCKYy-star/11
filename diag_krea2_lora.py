@@ -259,12 +259,24 @@ def main():
         a_fro = _fro(A)
         # effective delta magnitude ~ ||B A||_F <= ||B|| ||A|| (proxy, cheap)
         delta_upper = b_fro * a_fro
+        # rms of the merged delta W += B @ A  (entries of B@A are sums of
+        # rank products, so rms ~= sqrt(rank) * rms(B) * rms(A))
+        in_f = A.shape[1] if A.ndim == 2 else max(A.size, 1)
+        rank = A.shape[0] if A.ndim == 2 else 1
+        a_rms = a_fro / math.sqrt(A.size) if A.size else 0.0
+        delta_rms = math.sqrt(rank) * a_rms * b_scale
+        # reference weight rms: measured on the real Krea2 DiT (blocks 0/9/16/
+        # 21/27, all 8 projections) the trained weights sit at ~0.042 per
+        # element, and it is roughly independent of fan_in. (Using the
+        # kaiming-init formula here was 4x too optimistic.)
+        base_rms = 0.042
         rows.append(dict(
             name=base, A=ak, B=bk,
             b_shape=list(B.shape), a_shape=list(A.shape),
             b_absmax=b_absmax, b_fro=b_fro, b_rms=b_scale,
-            a_rms=(a_fro / math.sqrt(A.size) if A.size else 0.0),
+            a_rms=a_rms,
             delta_upper=delta_upper,
+            rel=(delta_rms / base_rms if base_rms else 0.0),
         ))
 
     global_max = max(r["b_absmax"] for r in rows)
@@ -297,6 +309,52 @@ def main():
         dead_blocks = [b for b in sorted(per_block) if per_block[b][0] == 0]
         if dead_blocks:
             print("  blocks with NO trained module:", dead_blocks)
+        print("-" * 78)
+        print("effective strength  ||B@A||rms / ||W||rms")
+        rels = sorted(r["rel"] for r in live)
+        med = rels[len(rels) // 2]
+        p90 = rels[int((len(rels) - 1) * 0.9)]
+        print("  median %.3f%%   p90 %.3f%%   max %.3f%%" % (
+            med * 100, p90 * 100, rels[-1] * 100))
+
+        # Calibration data measured with this exact script on real, working
+        # Krea2 LoRAs (rank 32, ai-toolkit):
+        #   DarkGhibli          4500 steps -> median 0.255%
+        #   Vision Vanguard     5000 steps -> median 0.290%
+        #   ber2da1             3000 steps -> median 0.681%
+        #   light               7000 steps -> median 2.306%
+        # So ~0.25% is the "starts to be usable" line and 0.6%+ is strong.
+        if med < 0.0005:
+            advice = "VERY EARLY - expect no visible effect yet."
+        elif med < 0.0015:
+            advice = ("WEAK - at most a hint of the trigger, roughly 1/5 of a "
+                      "usable LoRA.")
+        elif med < 0.0025:
+            advice = ("GETTING THERE - the trigger may just start to show; "
+                      "still under the usual usable level.")
+        elif med < 0.0060:
+            advice = ("USABLE - in the range of published Krea2 LoRAs; the "
+                      "trigger should be visible at strength 1.0.")
+        else:
+            advice = ("STRONG - clearly visible, and possibly over-trained. "
+                      "Try strength 0.7-0.9 at inference.")
+        print("  STRENGTH: " + advice)
+        print("  reference medians: 0.255% (4500 steps), 0.290% (5000), "
+              "0.681% (3000), 2.306% (7000)")
+        if step and med > 0:
+            try:
+                step_num = int(step)
+            except (TypeError, ValueError):
+                step_num = 0
+            if step_num > 0 and med < 0.0025:
+                # delta amplitude grows sub-linearly in step count; measured
+                # refs bracket the exponent at ~0.75-1.0. Show both ends.
+                lo = int(step_num * (0.0025 / med) ** 1.0)
+                hi = int(step_num * (0.0025 / med) ** (1.0 / 0.75))
+                print("  to reach ~0.25%%: roughly %d-%d total steps "
+                      "(+%d-%d more)" % (min(lo, hi), max(lo, hi),
+                                         min(lo, hi) - step_num,
+                                         max(lo, hi) - step_num))
         print("-" * 78)
         print("strongest trained modules (by lora_B RMS):")
         for r in live_sorted[:args.top]:

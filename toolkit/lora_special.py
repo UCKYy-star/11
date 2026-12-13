@@ -132,6 +132,10 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
     def apply_to(self):
         self.org_forward = self.org_module[0].forward
         self.org_module[0].forward = self.forward
+        # let memory managers find us: they must patch our base forward
+        # (org_forward) rather than overwrite module.forward, which would drop
+        # the adapter and leave lora_up at its zero init.
+        self.org_module[0]._lora_owner_ref = weakref.ref(self)
         # del self.org_module
 
 
@@ -195,6 +199,10 @@ class FullModule(ToolkitModuleMixin, torch.nn.Module):
     def apply_to(self):
         self.org_forward = self.org_module[0].forward
         self.org_module[0].forward = self.forward
+        # let memory managers find us: they must patch our base forward
+        # (org_forward) rather than overwrite module.forward, which would drop
+        # the adapter and leave lora_up at its zero init.
+        self.org_module[0]._lora_owner_ref = weakref.ref(self)
 
     def forward(self, x, *args, **kwargs):
         network: 'LoRASpecialNetwork' = self.network_ref()

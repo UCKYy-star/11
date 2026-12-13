@@ -460,13 +460,27 @@ class BaseSDTrainProcess(BaseTrainProcess):
         # one-shot gradient probe: hook lora_up so end_step_hook can report
         # which blocks actually receive gradient. A block whose lora_up grad is
         # always 0 is structurally dead (not in the graph), not under-trained.
+        # Resolve the real module path from the model so the report shows
+        # "blocks.21.attn.wv" regardless of the internal lora_name scheme.
+        name_by_id = {}
+        try:
+            for n, m in self.sd.get_model_to_train().named_modules():
+                name_by_id[id(m)] = n
+        except Exception:
+            pass
         self._lora_grad = {}
         for lora in loras:
             try:
                 p = getattr(getattr(lora, "lora_up", None), "weight", None)
                 if not isinstance(p, torch.nn.Parameter):
                     continue
-                key = getattr(lora, "lora_name", str(id(lora)))
+                key = None
+                try:
+                    key = name_by_id.get(id(lora.org_module[0]))
+                except Exception:
+                    key = None
+                if not key:
+                    key = getattr(lora, "lora_name", str(id(lora)))
                 self._lora_grad.setdefault(key, 0.0)
 
                 def _mk(k):

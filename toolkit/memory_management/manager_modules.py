@@ -7,6 +7,7 @@ I simply modified it to work with a memory management model and with AI Toolkit'
 """
 
 import os
+import weakref
 
 import torch
 import torch.nn as nn
@@ -297,6 +298,28 @@ def _move_params_to_cpu_and_pin(module: nn.Module):
                 )
             else:
                 param.data = cpu_data
+
+
+def _find_lora_owner(module: nn.Module):
+    """Return the LoRA/Full wrapper that owns ``module``, if any.
+
+    A LoRA wrapper rebinds ``org_module.forward = wrapper.forward`` in its
+    ``apply_to()``. If an offload manager later overwrites ``module.forward``
+    with its bouncing forward, the adapter is silently dropped: the wrapper's
+    ``lora_up`` (zero-initialised) stops receiving gradients and the layer is
+    never trained, while the base weight is still bounced correctly so the loss
+    looks reasonable. When a wrapper is present we must patch the wrapper's
+    ``org_forward`` (the base forward) instead, leaving ``wrapper.forward``
+    intact so the delta is still added on top of the bounced base weight.
+    """
+    for attr in ("_lora_owner_ref", "ara_lora_ref"):
+        ref = getattr(module, attr, None)
+        if ref is None:
+            continue
+        owner = ref() if isinstance(ref, weakref.ref) else ref
+        if owner is not None and hasattr(owner, "org_forward"):
+            return owner
+    return None
 
 
 # ==========================
@@ -716,9 +739,11 @@ class LinearLayerMemoryManager(BaseLayerMemoryManager):
         _move_params_to_cpu_and_pin(self.module)
 
         # 2) Hijack forward
-        if hasattr(self.module, "ara_lora_ref"):
-            # ARA, we need to replace the lora forward
-            self._original_forward = getattr(self.module.ara_lora_ref(), "org_forward")
+        self._lora_owner = _find_lora_owner(self.module)
+        if self._lora_owner is not None:
+            # patch the wrapper's base forward; keep wrapper.forward so the
+            # adapter delta is still applied on top of the bounced weight
+            self._original_forward = self._lora_owner.org_forward
         else:
             self._original_forward = getattr(self.module, "forward")
 
@@ -735,11 +760,11 @@ class LinearLayerMemoryManager(BaseLayerMemoryManager):
             # NOTE: do NOT move params to device here; autograd fn streams & bounces them
             return _BouncingLinearFn.apply(x, weight_cpu, bias_cpu, device)
 
-        if hasattr(self.module, "ara_lora_ref"):
-            self.module.ara_lora_ref().org_forward = _mm_forward
+        if self._lora_owner is not None:
+            self._lora_owner.org_forward = _mm_forward
         else:
             self.module.forward = _mm_forward
-        
+
         self.module._memory_management_device = self.manager.process_device
 
 
@@ -781,9 +806,11 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                 bias.data = _ensure_cpu_pinned(bias.data).detach()
 
         # 2) Hijack forward
-        if hasattr(self.module, "ara_lora_ref"):
-            # ARA, we need to replace the lora forward
-            self._original_forward = getattr(self.module.ara_lora_ref(), "org_forward")
+        self._lora_owner = _find_lora_owner(self.module)
+        if self._lora_owner is not None:
+            # patch the wrapper's base forward; keep wrapper.forward so the
+            # adapter delta is still applied on top of the bounced buffers
+            self._original_forward = self._lora_owner.org_forward
         else:
             self._original_forward = getattr(self.module, "forward")
 
@@ -870,8 +897,8 @@ class OstrisLinearLayerMemoryManager(BaseLayerMemoryManager):
                 _release_forward_slot(state, idx)
             return out
 
-        if hasattr(self.module, "ara_lora_ref"):
-            self.module.ara_lora_ref().org_forward = _mm_forward
+        if self._lora_owner is not None:
+            self._lora_owner.org_forward = _mm_forward
         else:
             self.module.forward = _mm_forward
 
@@ -908,9 +935,9 @@ class ConvLayerMemoryManager(BaseLayerMemoryManager):
         groups = self.module.groups
 
         # 2) Hijack forward
-        if hasattr(self.module, "ara_lora_ref"):
-            # ARA, we need to replace the lora forward
-            self._original_forward = getattr(self.module.ara_lora_ref(), "org_forward")
+        self._lora_owner = _find_lora_owner(self.module)
+        if self._lora_owner is not None:
+            self._original_forward = self._lora_owner.org_forward
         else:
             self._original_forward = getattr(self.module, "forward")
 
@@ -927,8 +954,8 @@ class ConvLayerMemoryManager(BaseLayerMemoryManager):
                 x, weight_cpu, bias_cpu, device, stride, padding, dilation, groups
             )
 
-        if hasattr(self.module, "ara_lora_ref"):
-            self.module.ara_lora_ref().org_forward = _mm_forward
+        if self._lora_owner is not None:
+            self._lora_owner.org_forward = _mm_forward
         else:
             self.module.forward = _mm_forward
         
